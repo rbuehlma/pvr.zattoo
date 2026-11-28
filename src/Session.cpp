@@ -77,15 +77,21 @@ void Session::LoginThread() {
         continue;
       }
       m_isConnected = true;
+      m_loginFailureNotified = false;
       kodi::Log(ADDON_LOG_DEBUG, "Login done");
       m_zatData->UpdateConnectionState("Zattoo connection established", PVR_CONNECTION_STATE_CONNECTED, "");
       kodi::QueueNotification(QUEUE_INFO, "", kodi::addon::GetLocalizedString(30202));
     }
     else
     {
-      kodi::Log(ADDON_LOG_ERROR, "Login failed");
-      m_nextLoginAttempt = std::time(0) + 3600;
-      kodi::QueueNotification(QUEUE_ERROR, "", kodi::addon::GetLocalizedString(30201));
+      // Login() has set m_nextLoginAttempt according to the kind of failure
+      kodi::Log(ADDON_LOG_ERROR, "Login failed. Next attempt in %lds.",
+          static_cast<long>(m_nextLoginAttempt - std::time(0)));
+      // Notify once per series of failures, not on every retry
+      if (!m_loginFailureNotified) {
+        m_loginFailureNotified = true;
+        kodi::QueueNotification(QUEUE_ERROR, "", kodi::addon::GetLocalizedString(30201));
+      }
     }
   }
 }
@@ -139,8 +145,12 @@ bool Session::Login(std::string u, std::string p)
 
      if (doc.is_discarded() || !doc["active"].get<bool>())
      {
-       kodi::Log(ADDON_LOG_ERROR, "Login failed.");
-           m_nextLoginAttempt = std::time(0) + 300;
+       // A 4xx or an inactive session means the server rejected the login
+       // (e.g. wrong credentials): don't retry too often. Anything else
+       // (network error, aborted request, 5xx) is likely transient.
+       bool rejected = (statusCode >= 400 && statusCode < 500) || !doc.is_discarded();
+       kodi::Log(ADDON_LOG_ERROR, "Login failed (status %i).", statusCode);
+       m_nextLoginAttempt = std::time(0) + (rejected ? 3600 : 60);
        Reset();
        return false;
      }

@@ -66,6 +66,7 @@ private:
   CSettings* m_settings;
   ParameterDB *m_parameterDB;
   time_t m_nextLoginAttempt = 0;
+  bool m_loginFailureNotified = false;
   std::atomic<bool> m_isConnected = {false};
   std::atomic<bool> m_running = {false};
   std::thread m_thread;
