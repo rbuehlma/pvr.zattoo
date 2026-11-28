@@ -200,7 +200,9 @@ time_t ZattooEpgProvider::SkipAlreadyLoaded(time_t startTime, time_t endTime) {
 
 void ZattooEpgProvider::DetailsThread()
 {
-  std::this_thread::sleep_for(std::chrono::seconds(10));
+  for (int i = 0; i < 100 && m_detailsThreadRunning; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
   kodi::Log(ADDON_LOG_DEBUG, "Details thread started");
   while (m_detailsThreadRunning)
   {
