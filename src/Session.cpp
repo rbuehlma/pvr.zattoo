@@ -17,6 +17,11 @@ Session::Session(HttpClient* httpClient, ZatData* zatData, CSettings* settings, 
 
 Session::~Session()
 {
+  Stop();
+}
+
+void Session::Stop()
+{
   m_running = false;
   if (m_thread.joinable())
     m_thread.join();
@@ -58,6 +63,10 @@ void Session::LoginThread() {
     kodi::Log(ADDON_LOG_DEBUG, "Login Zattoo");
     if (Login(username, password))
     {
+      // Don't (re)build the EPG provider if we are shutting down
+      if (!m_running) {
+        return;
+      }
       if (!m_zatData->SessionInitialized()) {
         m_nextLoginAttempt = std::time(0) + 60;
         continue;

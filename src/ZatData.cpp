@@ -198,6 +198,8 @@ ZatData::ZatData() :
 
 ZatData::~ZatData()
 {
+  m_session->Stop();
+
   for (auto updateThread : m_updateThreads)
   {
     delete updateThread;
