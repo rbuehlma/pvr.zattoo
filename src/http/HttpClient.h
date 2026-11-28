@@ -5,6 +5,9 @@
 #include "../sql/ParameterDB.h"
 #include "HttpStatusCodeHandler.h"
 
+#include <cstdint>
+#include <mutex>
+
 class HttpClient
 {
 public:
@@ -23,8 +26,14 @@ private:
   std::string HttpRequest(const std::string& action, const std::string& url, const std::string& postData, int &statusCode);
   std::string HttpRequestToCurl(Curl &curl, const std::string& action, const std::string& url, const std::string& postData, int &statusCode);
   std::string GenerateUUID();
+  std::string GetUUIDLocked();
+  // Guards m_beakerSessionId, m_uuid and m_sessionGeneration
+  std::mutex m_sessionMutex;
   std::string m_beakerSessionId;
   std::string m_uuid;
+  // Incremented by ClearSession(). Lets us ignore responses to requests that
+  // were sent with a session that has been cleared in the meantime.
+  uint64_t m_sessionGeneration = 0;
   ParameterDB *m_parameterDB;
   HttpStatusCodeHandler *m_statusCodeHandler = nullptr;
 };

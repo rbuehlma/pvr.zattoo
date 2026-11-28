@@ -63,7 +63,10 @@ bool ZatData::ReadDataJson()
   return true;
 }
 
-bool ZatData::LoadChannels()
+bool ZatData::LoadChannels(std::vector<PVRZattooChannelGroup>& channelGroups,
+                           std::map<int, ZatChannel>& channelsByUid,
+                           std::map<std::string, ZatChannel>& channelsByCid,
+                           std::map<std::string, ZatChannel>& visibleChannelsByCid)
 {
   std::map<std::string, ZatChannel> allChannels;
   int statusCode;
@@ -97,7 +100,7 @@ bool ZatData::LoadChannels()
   {
     PVRZattooChannelGroup group;
     group.name = Utils::JsonStringOrEmpty(groupItem, "name");
-    m_channelGroups.insert(m_channelGroups.end(), group);
+    channelGroups.insert(channelGroups.end(), group);
   }
   const json& channels = doc["channels"];
   for (const auto& channelItem : channels)
@@ -125,11 +128,11 @@ bool ZatData::LoadChannels()
         channel.strLogoPath = "http://logos.zattic.com" + Utils::JsonStringOrEmpty(qualityItem, "logo_white_84");
       }
     }
-    PVRZattooChannelGroup &group = m_channelGroups[channelItem["group_index"].get<int>()];
+    PVRZattooChannelGroup &group = channelGroups[channelItem["group_index"].get<int>()];
     group.channels.insert(group.channels.end(), channel);
     allChannels[cid] = channel;
-    m_channelsByCid[channel.cid] = channel;
-    m_channelsByUid[channel.iUniqueId] = channel;
+    channelsByCid[channel.cid] = channel;
+    channelsByUid[channel.iUniqueId] = channel;
   }
 
   PVRZattooChannelGroup favGroup;
@@ -143,23 +146,47 @@ bool ZatData::LoadChannels()
       ZatChannel channel = allChannels[favCid];
       channel.iChannelNumber = static_cast<int>(favGroup.channels.size() + 1);
       favGroup.channels.insert(favGroup.channels.end(), channel);
-      m_channelsByCid[channel.cid] = channel;
-      m_channelsByUid[channel.iUniqueId] = channel;
+      channelsByCid[channel.cid] = channel;
+      channelsByUid[channel.iUniqueId] = channel;
     }
   }
 
   if (m_settings->GetZatFavoritesOnly()) {
-    m_channelGroups.clear();
+    channelGroups.clear();
   }
 
   if (!favGroup.channels.empty())
-    m_channelGroups.insert(m_channelGroups.end(), favGroup);
+    channelGroups.insert(channelGroups.end(), favGroup);
 
-  for (const PVRZattooChannelGroup &group : m_channelGroups) {
+  for (const PVRZattooChannelGroup &group : channelGroups) {
     for (const ZatChannel &channel : group.channels) {
-      m_visibleChannelsByCid[channel.cid] = channel;
+      visibleChannelsByCid[channel.cid] = channel;
     }
   }
+  return true;
+}
+
+bool ZatData::GetChannelByUid(int uniqueId, ZatChannel& channel)
+{
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
+  auto iterator = m_channelsByUid.find(uniqueId);
+  if (iterator == m_channelsByUid.end())
+  {
+    return false;
+  }
+  channel = iterator->second;
+  return true;
+}
+
+bool ZatData::GetChannelByCid(const std::string& cid, ZatChannel& channel)
+{
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
+  auto iterator = m_channelsByCid.find(cid);
+  if (iterator == m_channelsByCid.end())
+  {
+    return false;
+  }
+  channel = iterator->second;
   return true;
 }
 
@@ -171,6 +198,7 @@ PVR_ERROR ZatData::GetChannelGroupsAmount(int& amount)
     return PVR_ERROR_SERVER_ERROR;
   }
 
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
   amount = static_cast<int>(m_channelGroups.size());
   return PVR_ERROR_NO_ERROR;
 }
@@ -270,6 +298,7 @@ PVR_ERROR ZatData::GetChannelGroups(bool radio, kodi::addon::PVRChannelGroupsRes
     return PVR_ERROR_SERVER_ERROR;
   }
 
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
   for (const auto& group : m_channelGroups)
   {
     kodi::addon::PVRChannelGroup xbmcGroup;
@@ -304,6 +333,7 @@ PVR_ERROR ZatData::GetChannelGroupMembers(const kodi::addon::PVRChannelGroup& gr
     return PVR_ERROR_SERVER_ERROR;
   }
 
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
   PVRZattooChannelGroup *myGroup;
   if ((myGroup = FindGroup(group.GetGroupName())) != nullptr)
   {
@@ -330,6 +360,7 @@ PVR_ERROR ZatData::GetChannelsAmount(int& amount)
     return PVR_ERROR_SERVER_ERROR;
   }
 
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
   amount = static_cast<int>(m_visibleChannelsByCid.size());
   return PVR_ERROR_NO_ERROR;
 }
@@ -344,6 +375,7 @@ PVR_ERROR ZatData::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& re
     return PVR_ERROR_SERVER_ERROR;
   }
 
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
   std::vector<PVRZattooChannelGroup>::iterator it;
   for (it = m_channelGroups.begin(); it != m_channelGroups.end(); ++it)
   {
@@ -420,8 +452,13 @@ PVR_ERROR ZatData::GetChannelStreamProperties(const kodi::addon::PVRChannel& cha
 {
   PVR_ERROR ret = PVR_ERROR_FAILED;
 
-  ZatChannel* ownChannel = FindChannel(channel.GetUniqueId());
-  kodi::Log(ADDON_LOG_DEBUG, "Get live url for channel %s", ownChannel->cid.c_str());
+  ZatChannel ownChannel;
+  if (!GetChannelByUid(channel.GetUniqueId(), ownChannel))
+  {
+    kodi::Log(ADDON_LOG_ERROR, "Channel %i not found.", channel.GetUniqueId());
+    return ret;
+  }
+  kodi::Log(ADDON_LOG_DEBUG, "Get live url for channel %s", ownChannel.cid.c_str());
 
   bool forceWithoutDrm = GetDrmLevel() <= 0;
   json doc;
@@ -429,11 +466,11 @@ PVR_ERROR ZatData::GetChannelStreamProperties(const kodi::addon::PVRChannel& cha
   while (true) {
     std::ostringstream dataStream;
     bool requiresDrm;
-    dataStream << GetQualityStreamParameter(ownChannel->cid, forceWithoutDrm, requiresDrm);
+    dataStream << GetQualityStreamParameter(ownChannel.cid, forceWithoutDrm, requiresDrm);
     dataStream << GetBasicStreamParameters(requiresDrm) << "&format=json&timeshift=10800";
     kodi::Log(ADDON_LOG_INFO, "Stream properties: %s.", dataStream.str().c_str());
     int statusCode;
-    std::string jsonString = m_httpClient->HttpPost(m_session->GetProviderUrl() + "/zapi/watch/live/" + ownChannel->cid, dataStream.str(), statusCode);
+    std::string jsonString = m_httpClient->HttpPost(m_session->GetProviderUrl() + "/zapi/watch/live/" + ownChannel.cid, dataStream.str(), statusCode);
 
     doc = json::parse(jsonString, nullptr, false);
     if (doc.is_discarded())
@@ -459,24 +496,6 @@ PVR_ERROR ZatData::GetChannelStreamProperties(const kodi::addon::PVRChannel& cha
   return ret;
 }
 
-ZatChannel *ZatData::FindChannel(int uniqueId)
-{
-  std::vector<PVRZattooChannelGroup>::iterator it;
-  for (it = m_channelGroups.begin(); it != m_channelGroups.end(); ++it)
-  {
-    std::vector<ZatChannel>::iterator it2;
-    for (it2 = it->channels.begin(); it2 != it->channels.end(); ++it2)
-    {
-      ZatChannel &channel = (*it2);
-      if (channel.iUniqueId == uniqueId)
-      {
-        return &channel;
-      }
-    }
-  }
-  return nullptr;
-}
-
 PVR_ERROR ZatData::GetEPGForChannel(int channelUid, time_t start, time_t end, kodi::addon::PVREPGTagsResultSet& results)
 {
   // Aligning the start- and end times improves caching
@@ -489,12 +508,20 @@ PVR_ERROR ZatData::GetEPGForChannel(int channelUid, time_t start, time_t end, ko
 
 void ZatData::GetEPGForChannelAsync(int uniqueChannelId, time_t iStart, time_t iEnd)
 {
+  // Held during the whole load so SessionInitialized() can't replace the
+  // provider or the channels it references in the meantime.
+  std::shared_lock<std::shared_mutex> lock(m_channelsMutex);
   if (!m_epgProvider) {
     kodi::Log(ADDON_LOG_WARNING, "EPG Provider not ready.");
     return;
   }
-  ZatChannel* channel = FindChannel(uniqueChannelId);
-  m_epgProvider->LoadEPGForChannel(*channel, iStart, iEnd);
+  auto iterator = m_channelsByUid.find(uniqueChannelId);
+  if (iterator == m_channelsByUid.end()) {
+    kodi::Log(ADDON_LOG_WARNING, "Channel %i not found.", uniqueChannelId);
+    return;
+  }
+  ZatChannel channel = iterator->second;
+  m_epgProvider->LoadEPGForChannel(channel, iStart, iEnd);
 }
 
 PVR_ERROR ZatData::SetRecordingPlayCount(const kodi::addon::PVRRecording& recording, int count)
@@ -644,10 +671,9 @@ PVR_ERROR ZatData::GetTimers(kodi::addon::PVRTimersResultSet& results)
       tag.SetTimerType(1);
       tag.SetEPGUid(static_cast<unsigned int>(recording["program_id"].get<int>()));
       std::string cid = Utils::JsonStringOrEmpty(recording, "cid");
-      auto iterator = m_channelsByCid.find(cid);
-      if (iterator != m_channelsByCid.end())
+      ZatChannel channel;
+      if (GetChannelByCid(cid, channel))
       {
-        ZatChannel channel = iterator->second;
         tag.SetClientChannelUid(channel.iUniqueId);
       }
 
@@ -671,10 +697,9 @@ PVR_ERROR ZatData::GetTimers(kodi::addon::PVRTimersResultSet& results)
       kodi::addon::PVRTimer tag;
 
       std::string cid = Utils::JsonStringOrEmpty(recording, "cid");
-      auto iterator = m_channelsByCid.find(cid);
-      if (iterator != m_channelsByCid.end())
+      ZatChannel channel;
+      if (GetChannelByCid(cid, channel))
       {
-        ZatChannel channel = iterator->second;
         tag.SetClientChannelUid(channel.iUniqueId);
       }
 
@@ -861,10 +886,9 @@ PVR_ERROR ZatData::GetRecordings(bool deleted, kodi::addon::PVRRecordingsResultS
       tag.SetIconPath(imageUrl);
 
       std::string cid = Utils::JsonStringOrEmpty(recording, "cid");
-      auto iterator = m_channelsByCid.find(cid);
-      if (iterator != m_channelsByCid.end())
+      ZatChannel channel;
+      if (GetChannelByCid(cid, channel))
       {
-        ZatChannel channel = iterator->second;
         tag.SetChannelUid(channel.iUniqueId);
         tag.SetChannelName(channel.name);
       } else {
@@ -954,10 +978,9 @@ std::string ZatData::GetBasicStreamParameters(bool requiresDrm) {
 
 std::string ZatData::GetQualityStreamParameter(const std::string& cid, bool forceWithoutDrm, bool& requiresDrm) {
   requiresDrm = !forceWithoutDrm;
-  auto iterator = m_channelsByCid.find(cid);
-  if (iterator != m_channelsByCid.end())
+  ZatChannel channel;
+  if (GetChannelByCid(cid, channel))
   {
-    ZatChannel channel = iterator->second;
     std::string selectedQuality;
     for (auto const& pair : channel.qualityWithDrm)
     {
@@ -1000,8 +1023,8 @@ PVR_ERROR ZatData::GetRecordingStreamProperties(const kodi::addon::PVRRecording&
   PVR_ERROR ret = PVR_ERROR_FAILED;
 
   std::string cid = "";
-  if (m_channelsByUid.count(recording.GetChannelUid())) {
-    ZatChannel& channel = m_channelsByUid[recording.GetChannelUid()];
+  ZatChannel channel;
+  if (GetChannelByUid(recording.GetChannelUid(), channel)) {
     cid = channel.cid;
   }
 
@@ -1094,7 +1117,8 @@ PVR_ERROR ZatData::IsEPGTagRecordable(const kodi::addon::PVREPGTag& tag, bool& i
 PVR_ERROR ZatData::GetEPGTagStreamProperties(const kodi::addon::PVREPGTag& tag, std::vector<kodi::addon::PVRStreamProperty>& properties)
 {
   std::ostringstream dataStream;
-  ZatChannel channel = m_channelsByUid[tag.GetUniqueChannelId()];
+  ZatChannel channel;
+  GetChannelByUid(tag.GetUniqueChannelId(), channel);
 
   std::string url = GetStreamUrlForProgram(channel.cid, tag.GetUniqueBroadcastId(), properties);
 
@@ -1192,9 +1216,9 @@ PVR_ERROR ZatData::GetEPGTagEdl(const kodi::addon::PVREPGTag& tag, std::vector<k
       entry.SetType(PVR_EDL_TYPE_COMBREAK);
       edl.emplace_back(entry);
     }
-  if (m_settings->GetSkipCommercials() && m_channelsByUid.count(tag.GetUniqueChannelId())) {
+  ZatChannel channel;
+  if (m_settings->GetSkipCommercials() && GetChannelByUid(tag.GetUniqueChannelId(), channel)) {
     json doc;
-    ZatChannel& channel = m_channelsByUid[tag.GetUniqueChannelId()];
     if (FetchStreamJsonForEDL("replay", channel.cid, tag.GetUniqueBroadcastId(), doc)) {
       AddCommercialBreaks(doc, edl);
     }
@@ -1266,13 +1290,27 @@ void ZatData::UpdateConnectionState(const std::string& connectionString, PVR_CON
 
 bool ZatData::SessionInitialized()
 {
-  if (m_epgProvider) {
-    delete m_epgProvider;
-  }
   kodi::Log(ADDON_LOG_INFO, "DRM Level: %i", m_settings->DrmLevel());
-  if (!LoadChannels()) {
+
+  // Load into local containers first so the HTTP requests don't block readers
+  std::vector<PVRZattooChannelGroup> channelGroups;
+  std::map<int, ZatChannel> channelsByUid;
+  std::map<std::string, ZatChannel> channelsByCid;
+  std::map<std::string, ZatChannel> visibleChannelsByCid;
+  bool channelsLoaded = LoadChannels(channelGroups, channelsByUid, channelsByCid, visibleChannelsByCid);
+
+  std::unique_lock<std::shared_mutex> lock(m_channelsMutex);
+  // The provider references m_visibleChannelsByCid, so it has to be gone
+  // (including its details thread) before the containers are replaced.
+  delete m_epgProvider;
+  m_epgProvider = nullptr;
+  if (!channelsLoaded) {
     return false;
   }
+  m_channelGroups.swap(channelGroups);
+  m_channelsByUid.swap(channelsByUid);
+  m_channelsByCid.swap(channelsByCid);
+  m_visibleChannelsByCid.swap(visibleChannelsByCid);
   m_epgProvider = new ZattooEpgProvider(this, m_session->GetProviderUrl(), *m_epgDB, *m_httpClient, m_categories, m_visibleChannelsByCid, m_session->GetPowerHash());
   return true;
 }
