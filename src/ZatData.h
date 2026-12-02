@@ -3,6 +3,7 @@
 #include <map>
 #include <thread>
 #include <mutex>
+#include <shared_mutex>
 #include "nlohmann/json.hpp"
 #include "ZatChannel.h"
 #include "Settings.h"
@@ -37,7 +38,6 @@ public:
   ZatData();
   ~ZatData();
   bool Initialize();
-  bool LoadChannels();
 
   PVR_ERROR GetCapabilities(kodi::addon::PVRCapabilities& capabilities) override;
   PVR_ERROR GetBackendName(std::string& name) override;
@@ -81,12 +81,20 @@ public:
   {
     return m_session->IsRecordingEnabled();
   }
+  bool IsConnected()
+  {
+    return m_session->IsConnected();
+  }
   void UpdateConnectionState(const std::string& connectionString, PVR_CONNECTION_STATE newState, const std::string& message);
   bool SessionInitialized();
   ADDON_STATUS SetSetting(const std::string& settingName,
                           const kodi::addon::CSettingValue& settingValue) override;
 
 private:
+  // Guards the channel containers and m_epgProvider. They are replaced by the
+  // login thread in SessionInitialized() while Kodi callbacks and the update
+  // threads read them.
+  std::shared_mutex m_channelsMutex;
   std::vector<PVRZattooChannelGroup> m_channelGroups;
   std::map<int, ZatChannel> m_channelsByUid;
   std::map<std::string, ZatChannel> m_channelsByCid;
@@ -105,7 +113,12 @@ private:
   nlohmann::json Login();
   bool InitSession(bool isReinit);
   bool ReinitSession();
-  ZatChannel* FindChannel(int uniqueId);
+  bool LoadChannels(std::vector<PVRZattooChannelGroup>& channelGroups,
+                    std::map<int, ZatChannel>& channelsByUid,
+                    std::map<std::string, ZatChannel>& channelsByCid,
+                    std::map<std::string, ZatChannel>& visibleChannelsByCid);
+  bool GetChannelByUid(int uniqueId, ZatChannel& channel);
+  bool GetChannelByCid(const std::string& cid, ZatChannel& channel);
   PVRZattooChannelGroup* FindGroup(const std::string& strName);
   std::string GetStreamTypeString(bool withDrm);
   bool IsDrmLimitApplied(nlohmann::json& doc);

@@ -17,6 +17,11 @@ Session::Session(HttpClient* httpClient, ZatData* zatData, CSettings* settings, 
 
 Session::~Session()
 {
+  Stop();
+}
+
+void Session::Stop()
+{
   m_running = false;
   if (m_thread.joinable())
     m_thread.join();
@@ -50,6 +55,11 @@ void Session::LoginThread() {
       continue;
     }
 
+    {
+      // Wait for a Reset() triggered by a 403 on another thread to complete
+      std::lock_guard<std::mutex> lock(m_resetMutex);
+    }
+
     m_zatData->UpdateConnectionState("Zattoo Connecting", PVR_CONNECTION_STATE_CONNECTING, "");
 
     std::string username = m_settings->GetZatUsername();
@@ -58,20 +68,30 @@ void Session::LoginThread() {
     kodi::Log(ADDON_LOG_DEBUG, "Login Zattoo");
     if (Login(username, password))
     {
+      // Don't (re)build the EPG provider if we are shutting down
+      if (!m_running) {
+        return;
+      }
       if (!m_zatData->SessionInitialized()) {
         m_nextLoginAttempt = std::time(0) + 60;
         continue;
       }
       m_isConnected = true;
+      m_loginFailureNotified = false;
       kodi::Log(ADDON_LOG_DEBUG, "Login done");
       m_zatData->UpdateConnectionState("Zattoo connection established", PVR_CONNECTION_STATE_CONNECTED, "");
       kodi::QueueNotification(QUEUE_INFO, "", kodi::addon::GetLocalizedString(30202));
     }
     else
     {
-      kodi::Log(ADDON_LOG_ERROR, "Login failed");
-      m_nextLoginAttempt = std::time(0) + 3600;
-      kodi::QueueNotification(QUEUE_ERROR, "", kodi::addon::GetLocalizedString(30201));
+      // Login() has set m_nextLoginAttempt according to the kind of failure
+      kodi::Log(ADDON_LOG_ERROR, "Login failed. Next attempt in %lds.",
+          static_cast<long>(m_nextLoginAttempt - std::time(0)));
+      // Notify once per series of failures, not on every retry
+      if (!m_loginFailureNotified) {
+        m_loginFailureNotified = true;
+        kodi::QueueNotification(QUEUE_ERROR, "", kodi::addon::GetLocalizedString(30201));
+      }
     }
   }
 }
@@ -90,7 +110,7 @@ bool Session::Login(std::string u, std::string p)
   SendHello();
 
   int statusCode;
-  std::string jsonString = m_httpClient->HttpGet(m_providerUrl + "/zapi/v3/session", statusCode);
+  std::string jsonString = m_httpClient->HttpGet(GetProviderUrl() + "/zapi/v3/session", statusCode);
 
   if (statusCode != 200)
   {
@@ -120,13 +140,17 @@ bool Session::Login(std::string u, std::string p)
      dataStream << "login=" << Utils::UrlEncode(m_settings->GetZatUsername()) << "&password="
          << Utils::UrlEncode(m_settings->GetZatPassword()) << "&format=json&remember=true";
      int statusCode;
-     std::string jsonString = m_httpClient->HttpPost(m_providerUrl + "/zapi/v3/account/login", dataStream.str(), statusCode);
+     std::string jsonString = m_httpClient->HttpPost(GetProviderUrl() + "/zapi/v3/account/login", dataStream.str(), statusCode);
      doc = json::parse(jsonString, nullptr, false);
 
      if (doc.is_discarded() || !doc["active"].get<bool>())
      {
-       kodi::Log(ADDON_LOG_ERROR, "Login failed.");
-           m_nextLoginAttempt = std::time(0) + 300;
+       // A 4xx or an inactive session means the server rejected the login
+       // (e.g. wrong credentials): don't retry too often. Anything else
+       // (network error, aborted request, 5xx) is likely transient.
+       bool rejected = (statusCode >= 400 && statusCode < 500) || !doc.is_discarded();
+       kodi::Log(ADDON_LOG_ERROR, "Login failed (status %i).", statusCode);
+       m_nextLoginAttempt = std::time(0) + (rejected ? 3600 : 60);
        Reset();
        return false;
      }
@@ -139,46 +163,53 @@ bool Session::Login(std::string u, std::string p)
   const json& account = doc["account"];
   const json& nonlive = doc["nonlive"];
 
-  m_countryCode = Utils::JsonStringOrEmpty(doc, "current_country");
-  m_serviceRegionCountry = Utils::JsonStringOrEmpty(account, "service_country");
+  std::string countryCode = Utils::JsonStringOrEmpty(doc, "current_country");
+  std::string serviceRegionCountry = Utils::JsonStringOrEmpty(account, "service_country");
+  std::string powerHash = Utils::JsonStringOrEmpty(doc, "power_guide_hash");
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_countryCode = countryCode;
+    m_serviceRegionCountry = serviceRegionCountry;
+    m_powerHash = powerHash;
+  }
   m_recallEnabled = Utils::JsonStringOrEmpty(nonlive, "replay_availability") == "available";
   m_recordingEnabled = Utils::JsonBoolOrFalse(nonlive, "recording_number_limit");
-  kodi::Log(ADDON_LOG_INFO, "Current country code: %s", m_countryCode.c_str());
+  kodi::Log(ADDON_LOG_INFO, "Current country code: %s", countryCode.c_str());
   kodi::Log(ADDON_LOG_INFO, "Service region country: %s",
-      m_serviceRegionCountry.c_str());
+      serviceRegionCountry.c_str());
   kodi::Log(ADDON_LOG_INFO, "Recall are %s",
       m_recallEnabled ? "enabled" : "disabled");
   kodi::Log(ADDON_LOG_INFO, "Recordings are %s",
       m_recordingEnabled ? "enabled" : "disabled");
-  m_powerHash = Utils::JsonStringOrEmpty(doc, "power_guide_hash");
 
   return true;
 }
 
 bool Session::LoadAppId()
 {
-  if (!m_appToken.empty()) {
+  if (!GetAppToken().empty()) {
     return true;
   }
 
   if (!LoadAppTokenFromTokenJson("token.json")) {
     int statusCode;
-    std::string html = m_httpClient->HttpGet(m_providerUrl + "/login", statusCode);
+    std::string html = m_httpClient->HttpGet(GetProviderUrl() + "/login", statusCode);
 
     if (!LoadAppTokenFromHtml(html)) {
       if (!LoadAppTokenFromJson(html)) {
-        m_appToken = m_parameterDB->Get("appToken");
-        return !m_appToken.empty();
+        std::string appToken = m_parameterDB->Get("appToken");
+        SetAppToken(appToken);
+        return !appToken.empty();
       }
     }
   }
-  m_parameterDB->Set("appToken", m_appToken);
+  m_parameterDB->Set("appToken", GetAppToken());
   return true;
 }
 
 bool Session::LoadAppTokenFromTokenJson(std::string tokenJsonPath) {
   int statusCode;
-  std::string jsonString = m_httpClient->HttpGet(m_providerUrl + "/" + tokenJsonPath, statusCode);
+  std::string jsonString = m_httpClient->HttpGet(GetProviderUrl() + "/" + tokenJsonPath, statusCode);
 
   json doc;
   doc = json::parse(jsonString, nullptr, false);
@@ -188,7 +219,7 @@ bool Session::LoadAppTokenFromTokenJson(std::string tokenJsonPath) {
     return false;
   }
 
-  m_appToken = doc["session_token"].get<std::string>();
+  SetAppToken(doc["session_token"].get<std::string>());
   return true;
 }
 
@@ -197,7 +228,7 @@ bool Session::LoadAppTokenFromHtml(std::string html) {
   if (basePos > 19)
   {
     size_t endPos = html.find("'", basePos);
-    m_appToken = html.substr(basePos, endPos - basePos);
+    SetAppToken(html.substr(basePos, endPos - basePos));
     return true;
   }
   return false;
@@ -212,7 +243,7 @@ bool Session::LoadAppTokenFromJson(std::string html) {
   size_t endPos = html.find("\"", basePos);
   std::string appJsPath = html.substr(basePos, endPos - basePos);
   int statusCode;
-  std::string content = m_httpClient->HttpGet(m_providerUrl + appJsPath, statusCode);
+  std::string content = m_httpClient->HttpGet(GetProviderUrl() + appJsPath, statusCode);
 
   basePos = content.find("\"token-") + 1;
   if (basePos < 6) {
@@ -235,11 +266,11 @@ bool Session::SendHello()
         << "app_tid=01054a65-1f0d-4a00-a441-44c2ec5fa357&"
         << "device_type=android_bigscreen 30/zattoo_2.2409.1/NVIDIA/SHIELD Android TV/mdarcy/1920x1080";
   } else {
-    dataStream << "app_version=3.2038.0&client_app_token=" << m_appToken;
+    dataStream << "app_version=3.2038.0&client_app_token=" << GetAppToken();
   }
   dataStream << "&uuid=" << uuid << "&format=json";
   int statusCode;
-  std::string jsonString = m_httpClient->HttpPost(m_providerUrl + "/zapi/v3/session/hello", dataStream.str(), statusCode);
+  std::string jsonString = m_httpClient->HttpPost(GetProviderUrl() + "/zapi/v3/session/hello", dataStream.str(), statusCode);
 
   json doc;
   doc = json::parse(jsonString, nullptr, false);
@@ -257,77 +288,96 @@ bool Session::SendHello()
 
 void Session::Reset()
 {
+  std::lock_guard<std::mutex> lock(m_resetMutex);
   SetProviderUrl();
   m_isConnected = false;
   m_httpClient->ClearSession();
-  m_appToken = "";
-  m_parameterDB->Set("appToken", m_appToken);
+  SetAppToken("");
+  m_parameterDB->Set("appToken", "");
   m_zatData->UpdateConnectionState("Zattoo session expired", PVR_CONNECTION_STATE_CONNECTING, "");
 }
 
 void Session::ErrorStatusCode (int statusCode) {
-  if (statusCode == 403)
+  if (statusCode != 403)
   {
-    kodi::Log(ADDON_LOG_ERROR, "Got 403. Try to re-init session.");
-    Reset();
+    return;
   }
+  // Only the first thread that sees the 403 of a connected session resets
+  // it. Further 403s, and 403s while the login thread is (re)connecting,
+  // are ignored. The login thread handles its own failures.
+  bool wasConnected = true;
+  if (!m_isConnected.compare_exchange_strong(wasConnected, false))
+  {
+    return;
+  }
+  kodi::Log(ADDON_LOG_ERROR, "Got 403. Try to re-init session.");
+  Reset();
+}
+
+void Session::SetAppToken(const std::string& appToken)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_appToken = appToken;
 }
 
 void Session::SetProviderUrl() {
+  std::string providerUrl;
   switch (m_settings->GetProvider())
     {
     case 1:
-      m_providerUrl = "https://www.netplus.tv";
+      providerUrl = "https://www.netplus.tv";
       break;
     case 2:
-      m_providerUrl = "https://mobiltv.quickline.com";
+      providerUrl = "https://mobiltv.quickline.com";
       break;
     case 3:
-      m_providerUrl = "https://tvplus.m-net.de";
+      providerUrl = "https://tvplus.m-net.de";
       break;
     case 4:
-      m_providerUrl = "https://player.waly.tv";
+      providerUrl = "https://player.waly.tv";
       break;
     case 5:
-      m_providerUrl = "https://www.meinewelt.cc";
+      providerUrl = "https://www.meinewelt.cc";
       break;
     case 6:
-      m_providerUrl = "https://www.bbv-tv.net";
+      providerUrl = "https://www.bbv-tv.net";
       break;
     case 7:
-      m_providerUrl = "https://www.vtxtv.ch";
+      providerUrl = "https://www.vtxtv.ch";
       break;
     case 8:
-      m_providerUrl = "https://www.myvisiontv.ch";
+      providerUrl = "https://www.myvisiontv.ch";
       break;
     case 9:
-      m_providerUrl = "https://iptv.glattvision.ch";
+      providerUrl = "https://iptv.glattvision.ch";
       break;
     case 10:
-      m_providerUrl = "https://www.saktv.ch";
+      providerUrl = "https://www.saktv.ch";
       break;
     case 11:
-      m_providerUrl = "https://nettv.netcologne.de";
+      providerUrl = "https://nettv.netcologne.de";
       break;
     case 12:
-      m_providerUrl = "https://tvonline.ewe.de";
+      providerUrl = "https://tvonline.ewe.de";
       break;
     case 13:
-      m_providerUrl = "https://www.quantum-tv.com";
+      providerUrl = "https://www.quantum-tv.com";
       break;
     case 14:
-      m_providerUrl = "https://tv.salt.ch";
+      providerUrl = "https://tv.salt.ch";
       break;
     case 15:
-      m_providerUrl = "https://tvonline.swb-gruppe.de";
+      providerUrl = "https://tvonline.swb-gruppe.de";
       break;
     case 16:
-      m_providerUrl = "https://www.1und1.tv";
+      providerUrl = "https://www.1und1.tv";
       break;
     case 17:
-      m_providerUrl = "https://tv.galaxus.ch";
+      providerUrl = "https://tv.galaxus.ch";
       break;
     default:
-      m_providerUrl = "https://zattoo.com";
+      providerUrl = "https://zattoo.com";
     }
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_providerUrl = providerUrl;
 }
