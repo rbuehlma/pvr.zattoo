@@ -23,11 +23,19 @@ HttpClient::~HttpClient()
 }
 
 void HttpClient::ClearSession() {
-  m_uuid = GetUUID();
+  std::lock_guard<std::mutex> lock(m_sessionMutex);
+  m_uuid = GetUUIDLocked();
   m_beakerSessionId = "";
+  ++m_sessionGeneration;
 }
 
 std::string HttpClient::GetUUID()
+{
+  std::lock_guard<std::mutex> lock(m_sessionMutex);
+  return GetUUIDLocked();
+}
+
+std::string HttpClient::GetUUIDLocked()
 {
   if (!m_uuid.empty())
   {
@@ -100,15 +108,20 @@ std::string HttpClient::HttpRequest(const std::string& action, const std::string
   curl.AddOption("acceptencoding", "gzip,deflate");
 
   std::string cookie = "";
-
-  if (!m_beakerSessionId.empty())
+  uint64_t sessionGeneration;
   {
-    cookie += "beaker.session.id=" + m_beakerSessionId + "; ";
-  }
+    std::lock_guard<std::mutex> lock(m_sessionMutex);
+    sessionGeneration = m_sessionGeneration;
 
-  if (!m_uuid.empty())
-  {
-    cookie += "uuid=" + m_uuid + "; ";
+    if (!m_beakerSessionId.empty())
+    {
+      cookie += "beaker.session.id=" + m_beakerSessionId + "; ";
+    }
+
+    if (!m_uuid.empty())
+    {
+      cookie += "uuid=" + m_uuid + "; ";
+    }
   }
 
   if (!cookie.empty()) {
@@ -121,18 +134,31 @@ std::string HttpClient::HttpRequest(const std::string& action, const std::string
 
   if (statusCode >= 400 || statusCode < 200) {
     kodi::Log(ADDON_LOG_ERROR, "Open URL failed with %i.", statusCode);
-    if (m_statusCodeHandler != nullptr) {
+    bool sessionChanged;
+    {
+      std::lock_guard<std::mutex> lock(m_sessionMutex);
+      sessionChanged = sessionGeneration != m_sessionGeneration;
+    }
+    // A late error for a request sent with an old session must not reset the
+    // session that has been established in the meantime.
+    if (m_statusCodeHandler != nullptr && !sessionChanged) {
       m_statusCodeHandler->ErrorStatusCode(statusCode);
     }
     return "";
   }
   std::string sessionId = curl.GetCookie("beaker.session.id");
-  if (!sessionId.empty() && m_beakerSessionId != sessionId)
+  if (!sessionId.empty())
   {
-    kodi::Log(ADDON_LOG_DEBUG, "Got new beaker.session.id: %s..",
-        sessionId.substr(0, 5).c_str());
-    m_beakerSessionId = sessionId;
-    m_parameterDB->Set("beakerSessionId", sessionId);
+    std::lock_guard<std::mutex> lock(m_sessionMutex);
+    // Don't let a response to a request with an old session overwrite the
+    // current session id.
+    if (sessionGeneration == m_sessionGeneration && m_beakerSessionId != sessionId)
+    {
+      kodi::Log(ADDON_LOG_DEBUG, "Got new beaker.session.id: %s..",
+          sessionId.substr(0, 5).c_str());
+      m_beakerSessionId = sessionId;
+      m_parameterDB->Set("beakerSessionId", sessionId);
+    }
   }
 
   return content;

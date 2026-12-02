@@ -66,7 +66,7 @@ void UpdateThread::Process()
       Cache::Cleanup();
     }
 
-    while (!loadEpgQueue.empty() && m_running)
+    while (!loadEpgQueue.empty() && m_running && static_cast<ZatData*>(m_zat)->IsConnected())
     {
       std::unique_lock<std::mutex> lock(mutex);
       if (!loadEpgQueue.empty())
